@@ -140,39 +140,20 @@ defmodule Wallabidi.Remote.WebSocket do
 
   @impl true
   def init(ws_url) do
-    uri = URI.parse(ws_url)
-    http_scheme = if uri.scheme in ["wss", "https"], do: :https, else: :http
-    ws_scheme = if uri.scheme in ["wss", "https"], do: :wss, else: :ws
-    port = uri.port || if(http_scheme == :https, do: 443, else: 80)
-    path = (uri.path || "/") <> if(uri.query, do: "?#{uri.query}", else: "")
+    case connect_websocket(URI.parse(ws_url), []) do
+      {:ok, conn, ref} ->
+        table =
+          :ets.new(:wallabidi_v2_subscribers, [
+            :set,
+            :public,
+            read_concurrency: true,
+            write_concurrency: true
+          ])
 
-    table =
-      :ets.new(:wallabidi_v2_subscribers, [
-        :set,
-        :public,
-        read_concurrency: true,
-        write_concurrency: true
-      ])
+        {:ok, %__MODULE__{conn: conn, ref: ref, subscribers_table: table}}
 
-    # Chromium 148 tightened DevTools' host allowlist: the upgrade
-    # request must carry `Host: localhost` (or an IP literal) or
-    # Chrome replies 500 "Host header is specified and is not an IP
-    # address or localhost." That bites docker-sibling topologies
-    # where the WS URL targets a hostname like `chrome:9222`.
-    # /json/version discovery already passes Host: localhost; mirror
-    # it here so both legs of the handshake match.
-    upgrade_headers = [{"host", "localhost"}]
-
-    with {:ok, conn} <- Mint.HTTP.connect(http_scheme, uri.host, port),
-         {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws_scheme, conn, path, upgrade_headers) do
-      {:ok, %__MODULE__{conn: conn, ref: ref, subscribers_table: table}}
-    else
       {:error, reason} ->
-        {:stop, {:connection_failed, reason}}
-
-      {:error, conn, reason} ->
-        Mint.HTTP.close(conn)
-        {:stop, {:upgrade_failed, reason}}
+        {:stop, reason}
     end
   end
 
@@ -267,6 +248,37 @@ defmodule Wallabidi.Remote.WebSocket do
   def terminate(_reason, state) do
     if state.conn, do: Mint.HTTP.close(state.conn)
     :ok
+  end
+
+  # ----- Connection setup -----
+
+  defp connect_websocket(%URI{} = uri, options) do
+    http_scheme = if uri.scheme in ["wss", "https"], do: :https, else: :http
+    ws_scheme = if http_scheme == :https, do: :wss, else: :ws
+    port = uri.port || if(http_scheme == :https, do: 443, else: 80)
+    path = (uri.path || "/") <> if(uri.query, do: "?#{uri.query}", else: "")
+
+    # Plain DevTools sockets, including Docker siblings, need Host: localhost.
+    # TLS gateways route requests by the endpoint's authority, which Mint sets.
+    headers = if ws_scheme == :ws, do: [{"host", "localhost"}], else: []
+
+    with {:ok, conn} <- Mint.HTTP.connect(http_scheme, uri.host, port, options),
+         {:ok, conn, ref} <- Mint.WebSocket.upgrade(ws_scheme, conn, path, headers) do
+      {:ok, conn, ref}
+    else
+      {:error, reason} ->
+        {:error, {:connection_failed, reason}}
+
+      {:error, conn, %Mint.WebSocketError{reason: :extended_connect_disabled}}
+      when options == [] ->
+        # An HTTP/2 gateway may accept classic WebSocket upgrades over HTTP/1.1.
+        Mint.HTTP.close(conn)
+        connect_websocket(uri, protocols: [:http1])
+
+      {:error, conn, reason} ->
+        Mint.HTTP.close(conn)
+        {:error, {:upgrade_failed, reason}}
+    end
   end
 
   # ----- Frame processing -----

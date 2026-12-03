@@ -88,7 +88,14 @@ When Chrome runs as a service in your Docker Compose stack, point Wallabidi at i
 WALLABIDI_CHROME_URL=chrome:9222
 ```
 
-Wallabidi auto-discovers the WebSocket URL via `/json/version`. Full `ws://` URLs also work for backward compat.
+With a host and port, Wallabidi discovers the WebSocket URL via `/json/version`.
+You can also supply a full browser-level `ws://` or `wss://` URL. Wallabidi uses
+that URL directly, including its path and query string.
+
+For hosted Chrome, set `WALLABIDI_CHROME_URL` from your CI secret store. Keep
+URLs that grant browser access out of source control and logs. The
+[Cloudbrowser connection guide](https://cloudbrowser.tv/docs/connections) shows
+one example of a hosted CDP endpoint.
 
 ## CI (GitHub Actions)
 
